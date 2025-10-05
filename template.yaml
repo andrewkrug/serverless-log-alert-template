@@ -1,0 +1,172 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Serverless Log Alert - Automatically tag EC2 instances on sudo session detection'
+
+Parameters:
+  LogGroupArn:
+    Type: String
+    Description: ARN of the CloudWatch Log Group to monitor
+    Default: 'arn:aws:logs:us-west-2:123456789012:log-group:/aws/ec2/systemd/journal'
+    AllowedPattern: 'arn:aws:logs:[a-z0-9-]+:[0-9]{12}:log-group:.+'
+
+Resources:
+  # Lambda Execution Role
+  LogAlertLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EC2TaggingPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:CreateTags
+                  - ec2:DescribeInstances
+                Resource: '*'
+
+  # Lambda Function
+  LogAlertFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: sudo-session-alert-handler
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt LogAlertLambdaRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import base64
+          import gzip
+          import boto3
+          import re
+
+          ec2_client = boto3.client('ec2')
+
+          def get_instance_id_from_hostname(hostname):
+              """Resolve hostname to EC2 instance ID"""
+              try:
+                  # Query EC2 for instances with matching private DNS name
+                  response = ec2_client.describe_instances(
+                      Filters=[
+                          {
+                              'Name': 'private-dns-name',
+                              'Values': [hostname]
+                          },
+                          {
+                              'Name': 'instance-state-name',
+                              'Values': ['running', 'stopped', 'stopping']
+                          }
+                      ]
+                  )
+
+                  for reservation in response['Reservations']:
+                      for instance in reservation['Instances']:
+                          return instance['InstanceId']
+
+                  print(f"No instance found for hostname: {hostname}")
+                  return None
+              except Exception as e:
+                  print(f"Error resolving hostname {hostname}: {str(e)}")
+                  return None
+
+          def lambda_handler(event, context):
+              # Decode base64 and decompress gzip
+              compressed_payload = base64.b64decode(event['awslogs']['data'])
+              uncompressed_payload = gzip.decompress(compressed_payload)
+              log_data = json.loads(uncompressed_payload)
+
+              print(f"Processing log group: {log_data['logGroup']}")
+              print(f"Processing log stream: {log_data['logStream']}")
+
+              for log_event in log_data['logEvents']:
+                  message = log_event['message']
+                  print(f"Raw log message: {message}")
+
+                  # Parse the JSON message from journald
+                  try:
+                      log_entry = json.loads(message)
+
+                      # Extract hostname and sudo session details
+                      hostname = log_entry.get('host')
+                      sudo_message = log_entry.get('message', '')
+                      uid = log_entry.get('_UID')
+
+                      print(f"Parsed - Host: {hostname}, UID: {uid}, Message: {sudo_message}")
+
+                      # Verify this is a sudo session event
+                      if 'pam_unix(sudo:session)' in sudo_message and hostname:
+                          instance_id = get_instance_id_from_hostname(hostname)
+
+                          if instance_id:
+                              try:
+                                  print(f"Tagging instance {instance_id} ({hostname}) as tainted due to sudo session by UID {uid}")
+                                  ec2_client.create_tags(
+                                      Resources=[instance_id],
+                                      Tags=[
+                                          {
+                                              'Key': 'state',
+                                              'Value': 'tainted'
+                                          },
+                                          {
+                                              'Key': 'tainted-reason',
+                                              'Value': 'sudo-session-detected'
+                                          },
+                                          {
+                                              'Key': 'tainted-uid',
+                                              'Value': str(uid)
+                                          }
+                                      ]
+                                  )
+                                  print(f"Successfully tagged instance {instance_id}")
+                              except Exception as e:
+                                  print(f"Error tagging instance {instance_id}: {str(e)}")
+
+                  except json.JSONDecodeError:
+                      print(f"Message is not valid JSON, skipping")
+
+              return {
+                  'statusCode': 200,
+                  'body': json.dumps('Processing complete')
+              }
+
+  # Lambda Permission for CloudWatch Logs
+  LogAlertLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref LogAlertFunction
+      Action: lambda:InvokeFunction
+      Principal: logs.amazonaws.com
+      SourceArn: !Sub '${LogGroupArn}:*'
+
+  # Subscription Filter
+  SudoSessionSubscriptionFilter:
+    Type: AWS::Logs::SubscriptionFilter
+    DependsOn: LogAlertLambdaPermission
+    Properties:
+      FilterName: sudo_session_trigger
+      FilterPattern: '"pam_unix(sudo:session)"'
+      LogGroupName: !Select [6, !Split [':', !Ref LogGroupArn]]
+      DestinationArn: !GetAtt LogAlertFunction.Arn
+
+Outputs:
+  LambdaFunctionArn:
+    Description: ARN of the Lambda function
+    Value: !GetAtt LogAlertFunction.Arn
+
+  LambdaFunctionName:
+    Description: Name of the Lambda function
+    Value: !Ref LogAlertFunction
+
+  SubscriptionFilterName:
+    Description: Name of the subscription filter
+    Value: !Ref SudoSessionSubscriptionFilter
